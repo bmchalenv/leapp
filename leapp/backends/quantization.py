@@ -148,6 +148,8 @@ def _is_functional_linear(node: torch.fx.Node) -> bool:
 
 def rehydrate_frozen_linear_modules(
     module: torch.nn.Module, *, input_feature_multiple: int | None = None,
+    example_inputs: Sequence[torch.Tensor] | None = None,
+    min_activation_blocks: int | None = None,
 ) -> int:
     """Replace frozen FX functional linear calls with equivalent ``nn.Linear`` modules.
 
@@ -155,10 +157,20 @@ def rehydrate_frozen_linear_modules(
     ``get_attr``. Dynamic-weight linear operations retain their original graph
     form because converting them would change their behavior. An optional input
     feature multiple leaves unsupported layers in their original higher-
-    precision form.
+    precision form. ``min_activation_blocks`` uses the supplied traced example
+    inputs to retain layers with too few dynamic FP4 blocks at higher precision.
     """
     if not isinstance(module, torch.fx.GraphModule):
         return 0
+
+    if min_activation_blocks is not None:
+        if example_inputs is None:
+            raise ValueError(
+                "example_inputs are required when min_activation_blocks is set."
+            )
+        from torch.fx.passes.shape_prop import ShapeProp
+
+        ShapeProp(module).propagate(*example_inputs)
 
     graph = module.graph
     rewritten = 0
@@ -181,6 +193,20 @@ def rehydrate_frozen_linear_modules(
             continue
         if input_feature_multiple and weight.shape[0] % 2:
             continue
+        if min_activation_blocks is not None:
+            input_node = node.args[0]
+            tensor_meta = (
+                input_node.meta.get("tensor_meta")
+                if isinstance(input_node, torch.fx.Node) else None
+            )
+            shape = getattr(tensor_meta, "shape", None)
+            if shape is None:
+                continue
+            block_count = 1
+            for dimension in shape:
+                block_count *= int(dimension)
+            if block_count // 16 < min_activation_blocks:
+                continue
         if bias is not None and (
                 not isinstance(bias, torch.Tensor) or bias.shape != (weight.shape[0],)):
             continue
@@ -207,6 +233,85 @@ def rehydrate_frozen_linear_modules(
         graph.lint()
         module.recompile()
     return rewritten
+
+
+def _align_nvfp4_gemm_biases(onnx_model) -> None:
+    """Cast FP32 GEMM biases to ModelOpt's FP16 NVFP4 GEMM precision.
+
+    ``NVFP4QuantExporter`` inserts FP16 casts for the first two Gemm operands
+    after packing weights, but Gemm's optional bias input remains FP32. TensorRT
+    requires all three operands to have the same type in a strongly typed graph.
+    """
+    import onnx
+
+    initializer_types = {
+        initializer.name: initializer.data_type
+        for initializer in onnx_model.graph.initializer
+    }
+    rewritten_nodes = []
+    for node in onnx_model.graph.node:
+        if (
+            node.op_type != "Gemm"
+            or len(node.input) != 3
+            or not any(input_name.endswith("_f16") for input_name in node.input[:2])
+            or initializer_types.get(node.input[2]) != onnx.TensorProto.FLOAT
+        ):
+            rewritten_nodes.append(node)
+            continue
+        bias_name = node.input[2]
+        cast_name = f"{node.output[0]}_bias_f16"
+        rewritten_nodes.append(
+            onnx.helper.make_node(
+                "Cast",
+                inputs=[bias_name],
+                outputs=[cast_name],
+                to=onnx.TensorProto.FLOAT16,
+                name=f"{node.name}_bias_to_f16",
+            )
+        )
+        node.input[2] = cast_name
+        rewritten_nodes.append(node)
+    onnx_model.graph.ClearField("node")
+    onnx_model.graph.node.extend(rewritten_nodes)
+
+
+def _align_nvfp4_gemm_inputs(onnx_model) -> None:
+    """Restore FP32 at NVFP4-to-FP32 Gemm boundaries.
+
+    A rehydrated NVFP4 linear emits FP16 after ModelOpt's packed-weight
+    post-processing. Frozen functional linear layers that remain FP32 therefore
+    need an explicit boundary cast before TensorRT's strongly typed Gemm.
+    """
+    import onnx
+
+    initializer_types = {
+        initializer.name: initializer.data_type
+        for initializer in onnx_model.graph.initializer
+    }
+    rewritten_nodes = []
+    for node in onnx_model.graph.node:
+        if (
+            node.op_type != "Gemm"
+            or len(node.input) < 2
+            or initializer_types.get(node.input[1]) != onnx.TensorProto.FLOAT
+        ):
+            rewritten_nodes.append(node)
+            continue
+        input_name = node.input[0]
+        cast_name = f"{node.output[0]}_input_f32"
+        rewritten_nodes.append(
+            onnx.helper.make_node(
+                "Cast",
+                inputs=[input_name],
+                outputs=[cast_name],
+                to=onnx.TensorProto.FLOAT,
+                name=f"{node.name}_input_to_f32",
+            )
+        )
+        node.input[0] = cast_name
+        rewritten_nodes.append(node)
+    onnx_model.graph.ClearField("node")
+    onnx_model.graph.node.extend(rewritten_nodes)
 
 
 def export_nvfp4_from_module(node_context, module: torch.nn.Module,
@@ -238,8 +343,19 @@ def export_nvfp4_from_module(node_context, module: torch.nn.Module,
 
     device = torch.device("cuda")
     quantized_module = copy.deepcopy(module).eval().to(device)
-    rehydrate_frozen_linear_modules(quantized_module, input_feature_multiple=16)
     reader = CapturedInputReader(node_context)
+    example_inputs = tuple(
+        description.value.detach().clone().to(device)
+        if isinstance(description.value, torch.Tensor)
+        else torch.from_numpy(description.value).to(device)
+        for description in node_context.inputs
+    )
+    rehydrate_frozen_linear_modules(
+        quantized_module,
+        input_feature_multiple=16,
+        example_inputs=example_inputs,
+        min_activation_blocks=2,
+    )
 
     def calibration_loop(model):
         reader.rewind()
@@ -253,12 +369,6 @@ def export_nvfp4_from_module(node_context, module: torch.nn.Module,
 
     mtq.quantize(quantized_module, mtq.NVFP4_DEFAULT_CFG, calibration_loop)
 
-    example_inputs = tuple(
-        description.value.detach().clone().to(device)
-        if isinstance(description.value, torch.Tensor)
-        else torch.from_numpy(description.value).to(device)
-        for description in node_context.inputs
-    )
     with torch.inference_mode(), configure_linear_module_onnx_quantizers(
             quantized_module):
         torch.onnx.export(
@@ -283,6 +393,8 @@ def export_nvfp4_from_module(node_context, module: torch.nn.Module,
             "currently eligible for NVFP4."
         )
     quantized_onnx = NVFP4QuantExporter.process_model(quantized_onnx)
+    _align_nvfp4_gemm_biases(quantized_onnx)
+    _align_nvfp4_gemm_inputs(quantized_onnx)
     onnx.save(quantized_onnx, output_path)
 
 

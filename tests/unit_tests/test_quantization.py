@@ -119,6 +119,32 @@ def test_rehydrate_frozen_linear_modules_skips_incompatible_block_size():
     assert rehydrate_frozen_linear_modules(module, input_feature_multiple=16) == 0
 
 
+def test_rehydrate_frozen_linear_modules_requires_two_traced_fp4_blocks():
+    class FrozenLinear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("weight", torch.ones(16, 16))
+
+        def forward(self, x):
+            return torch.nn.functional.linear(x, self.weight)
+
+    one_block = torch.fx.symbolic_trace(FrozenLinear())
+    assert rehydrate_frozen_linear_modules(
+        one_block,
+        input_feature_multiple=16,
+        example_inputs=(torch.ones(1, 16),),
+        min_activation_blocks=2,
+    ) == 0
+
+    two_blocks = torch.fx.symbolic_trace(FrozenLinear())
+    assert rehydrate_frozen_linear_modules(
+        two_blocks,
+        input_feature_multiple=16,
+        example_inputs=(torch.ones(2, 16),),
+        min_activation_blocks=2,
+    ) == 1
+
+
 def test_onnx_backend_saves_requested_variants_and_metadata(tmp_path):
     context = _node_context()
     backend = ONNXExportBackend(

@@ -86,8 +86,10 @@ constant weight and bias tensors. Before NVFP4 export, LEAPP rehydrates those
 safe constant-weight patterns into equivalent `nn.Linear` modules. This does
 not change the floating-point computation; LEAPP only applies the rewrite when
 the weight is two-dimensional and the optional bias has the matching output
-shape. Layers whose input width is not divisible by NVFP4's 16-element block
-size, whose output width is odd, dynamic-weight operations, and unsupported
+shape. TensorRT 10.16.1 rejects ModelOpt's dynamic FP4 graph when the traced
+activation has only one 16-element block, so LEAPP requires at least two such
+blocks in the traced activation. Layers whose input width is not divisible by
+16, whose output width is odd, dynamic-weight operations, and unsupported
 patterns remain at higher precision. NVFP4 fails clearly if no eligible linear
 layer remains rather than emitting a mislabeled artifact.
 
@@ -103,8 +105,10 @@ For each eligible functional linear node, LEAPP:
    `aten.linear.default` calls.
 2. Requires the weight and optional bias to be graph `get_attr` constants.
    Dynamic weights and biases are deliberately not rewritten.
-3. Requires a two-dimensional weight with an input width divisible by 16 and
-   an even output width, matching ModelOpt's NVFP4 weight-packing constraints.
+3. Requires a two-dimensional weight with an input width divisible by 16, an
+   even output width, and at least two 16-element blocks in the traced input
+   activation. The last condition avoids a TensorRT 10.16.1 / ModelOpt export
+   compatibility issue for graphs with only one dynamic FP4 scale value.
 4. Creates a uniquely named, frozen `nn.Linear` module with exactly copied
    weight and bias values, dtype, and device.
 5. Replaces the functional operation with an FX `call_module` node and

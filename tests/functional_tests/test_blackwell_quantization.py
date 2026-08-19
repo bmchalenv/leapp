@@ -26,22 +26,24 @@ import torch
 
 from leapp.backends.onnx_export_backend import ONNXExportBackend
 from leapp.utils.tensor_description import TensorDescription
+from tests.functional_tests._tensorrt_runner import TensorRTRunner
 
 
 _RUN_TENSORRT_TESTS = os.environ.get("LEAPP_TENSORRT_TESTS") == "1"
 _RUN_MODELOPT_TESTS = os.environ.get("LEAPP_MODELOPT_TESTS") == "1"
+_WIDTH = 32
 
 
 def _save_matmul_model(path: Path):
     weight = helper.make_tensor(
-        "weight", TensorProto.FLOAT, [16, 16],
-        [float(row == column) for row in range(16) for column in range(16)],
+        "weight", TensorProto.FLOAT, [_WIDTH, _WIDTH],
+        [float(row == column) for row in range(_WIDTH) for column in range(_WIDTH)],
     )
     graph = helper.make_graph(
         [helper.make_node("MatMul", ["x", "weight"], ["y"])],
         "matmul",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 16])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 16])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, _WIDTH])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, _WIDTH])],
         [weight],
     )
     onnx.save(
@@ -56,9 +58,11 @@ class _Program:
 
 
 def _quantized_backend():
-    input_desc = TensorDescription("x", torch.arange(16, dtype=torch.float32).unsqueeze(0))
-    input_desc.cached_values = [torch.arange(16, 0, -1, dtype=torch.float32).unsqueeze(0)]
-    output_desc = TensorDescription("y", torch.zeros(1, 16))
+    input_desc = TensorDescription(
+        "x", torch.arange(_WIDTH, dtype=torch.float32).unsqueeze(0))
+    input_desc.cached_values = [
+        torch.arange(_WIDTH, 0, -1, dtype=torch.float32).unsqueeze(0)]
+    output_desc = TensorDescription("y", torch.zeros(1, _WIDTH))
     context = SimpleNamespace(
         name="blackwell_policy",
         inputs=[input_desc],
@@ -68,7 +72,7 @@ def _quantized_backend():
     backend = ONNXExportBackend(
         context, {"quantization": ["int8", "fp8", "nvfp4"]})
     backend.compiled_model = _Program()
-    backend.compiled_module = torch.nn.Linear(16, 16).eval()
+    backend.compiled_module = torch.nn.Linear(_WIDTH, _WIDTH).eval()
     return backend
 
 
@@ -104,6 +108,7 @@ def test_blackwell_fp8_and_nvfp4_variants_build_and_execute(tmp_path):
                 "trtexec",
                 f"--onnx={model_path}",
                 f"--saveEngine={engine_path}",
+                "--stronglyTyped",
                 "--warmUp=0",
                 "--duration=0",
                 "--iterations=1",
@@ -111,11 +116,11 @@ def test_blackwell_fp8_and_nvfp4_variants_build_and_execute(tmp_path):
             text=True,
             capture_output=True,
         )
-        if result.returncode and mode == "nvfp4" and "ScaleMode is illegal" in result.stderr:
-            pytest.xfail(
-                "TensorRT 10.16 cannot parse ModelOpt 0.46's NVFP4 dynamic "
-                "activation Q/DQ sequence; validate this variant with a newer "
-                "TensorRT build on the Blackwell deployment image."
-            )
         result.check_returncode()
         assert engine_path.exists()
+
+    runner = TensorRTRunner(tmp_path / "blackwell_policy.nvfp4.engine")
+    outputs = runner.run({
+        "x": backend.node_context.inputs[0].cached_values[0].numpy(),
+    })
+    assert outputs["y"].shape == (1, _WIDTH)
