@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+import argparse
+
 import torch
 import leapp
 from leapp import annotate
@@ -164,7 +166,18 @@ def get_model(model_path):
     return model.eval()
 
 
-def main():
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--quantization",
+        nargs="+",
+        choices=("int8", "fp8", "nvfp4"),
+        help="Generate INT8 and optional Blackwell-specific ONNX variants.",
+    )
+    return parser.parse_args()
+
+
+def main(quantization=None):
     mock_observation_data = {
         "joint_pos": torch.randn(19, device=DEVICE, dtype=DTYPE),
         "joint_vel": torch.randn(19, device=DEVICE, dtype=DTYPE),
@@ -181,14 +194,23 @@ def main():
         observation_data = annotate.input_tensors("wbc_plain", {"": mock_observation_data})
         final_actions, raw_actions = run_model(model, **observation_data)
         print(final_actions)
-        annotate.output_tensors("wbc_plain", {"final_actions": final_actions, "raw_actions": raw_actions}, export_with="onnx")
+        annotate.output_tensors(
+            "wbc_plain",
+            {"final_actions": final_actions, "raw_actions": raw_actions},
+            export_with="onnx",
+            quantization=quantization,
+        )
         mock_observation_data["previous_actions"] = raw_actions
     # show results
     print("finished running model")
 
 
 if __name__ == "__main__":
+    args = parse_args()
     leapp.start("sample_wbc_graph", verbose=True)
-    main()
+    main(args.quantization)
     leapp.stop()
-    leapp.compile_graph()
+    leapp.compile_graph(
+        rtol=5e-2 if args.quantization else 1e-3,
+        atol=5e-2 if args.quantization else 1e-5,
+    )

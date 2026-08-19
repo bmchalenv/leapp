@@ -47,6 +47,7 @@ Full guides and API reference live at **[https://nvidia-isaac.github.io/leapp/](
 - [Getting started](https://nvidia-isaac.github.io/leapp/getting_started.html) — install, first pipeline, generated output
 - [Guides](https://nvidia-isaac.github.io/leapp/guides/index.html) — node patterns, export options, feedback graphs, semantic data, runtime validation
 - [API reference](https://nvidia-isaac.github.io/leapp/api/index.html)
+- [Quantization plan](QUANTIZATION.md) — TensorRT-ready INT8, FP8, and NVFP4 ONNX variants
 
 ## License
 

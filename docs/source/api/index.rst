@@ -474,6 +474,9 @@ Parameters
     ``"onnx-dynamo"``, and ``"onnx-torchscript"``. See
     :doc:`/guides/export`.
   * ``backend_params`` (dict): Backend-specific parameters.
+  * ``quantization`` (str | Sequence[str] | None): ONNX-only ModelOpt PTQ
+    modes. Supported values are ``"int8"``, ``"fp8"``, and ``"nvfp4"``;
+    quantized exports must include ``"int8"``.
 
 Behavior
 ~~~~~~~~
@@ -507,6 +510,9 @@ Parameters
 * ``export_with`` (str | None, optional): Export backend. Common values
   ``"jit"``, ``"onnx"``, and ``"exported-program"`` (alias ``"pt2"``).
 * ``backend_params`` (dict, optional): Backend-specific parameters.
+* ``quantization`` (str | Sequence[str] | None, optional): ONNX-only ModelOpt
+  PTQ mode or modes. Include ``"int8"``; optionally add ``"fp8"`` and
+  ``"nvfp4"`` for Blackwell-specific artifacts.
 
 Behavior
 ~~~~~~~~

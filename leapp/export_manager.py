@@ -357,9 +357,12 @@ class ExportManager:
             flattened_static_outputs = flatten_io_structure(normalized_static_outputs, '')
 
         export_with = None if self.is_dry_run(node_name) else kwargs.get("export_with", None)
+        backend_params = dict(kwargs.get("backend_params", {}))
+        if kwargs.get("quantization") is not None:
+            backend_params["quantization"] = kwargs["quantization"]
         traced_tensors_node.compile_trace(flattened_tensors,
                                           backend=export_with,
-                                          backend_params=kwargs.get("backend_params", {}),
+                                          backend_params=backend_params,
                                           static_tensors=flattened_static_outputs,
                                           semantics_map=metadata,
                                           static_semantics_map=static_outputs_metadata)
@@ -633,6 +636,7 @@ class ExportManager:
             name = params.get("node_name", func.__name__)
             export_with = params.get("export_with", None)
             backend_params = params.get("backend_params", {})
+            quantization = params.get("quantization", None)
             
             @functools.wraps(func)
             def wrapper(*args, **kwargs):
@@ -701,6 +705,7 @@ class ExportManager:
                         output_dict,
                         export_with=export_with,
                         backend_params=backend_params,
+                        quantization=quantization,
                     )
                 else:
                     self.output_tensors(
@@ -708,6 +713,7 @@ class ExportManager:
                         {return_names[0]: result},
                         export_with=export_with,
                         backend_params=backend_params,
+                        quantization=quantization,
                     )
                 # ~~~~~~~~~~~~~~~~~~~ set up outputs ~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
                 return result
@@ -829,6 +835,12 @@ class ExportManager:
                 if model_path:
                     description['parameters']['model_path'] = get_relative_path(
                         model_path, self.SAVE_PATH)
+                for variant in description['parameters'].get(
+                        'quantization_variants', {}).values():
+                    variant_path = variant.get('model_path')
+                    if variant_path:
+                        variant['model_path'] = get_relative_path(
+                            variant_path, self.SAVE_PATH)
             models["models"][node.name] = description
         return models
 

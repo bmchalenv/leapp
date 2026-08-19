@@ -4,6 +4,8 @@ Export configuration
 
 This guide covers export backend selection and advanced export options.
 For dry-run and non-traced debugging modes, see :doc:`debugging`.
+For TensorRT-ready ONNX quantization variants, see ``QUANTIZATION.md`` in the
+repository root.
 
 Backend names and aliases
 =========================
@@ -183,6 +185,28 @@ exporting recurrent models (e.g. ``nn.GRU``, ``nn.LSTM``). See
 
    leapp.stop()
    leapp.compile_graph(validate=True)
+
+TensorRT-ready quantization variants
+------------------------------------
+
+Install the optional dependency with ``pip install 'leapp[quantization]'`` and
+pass ``quantization`` directly to an ONNX node. ``"int8"`` is required and is
+the portable default artifact; ``"fp8"`` and ``"nvfp4"`` add Blackwell-specific
+variants.
+
+.. code-block:: python
+
+   annotate.output_tensors(
+       "policy",
+       {"action": action},
+       export_with="onnx",
+       quantization=["int8", "fp8", "nvfp4"],
+   )
+
+LEAPP calibrates each variant with its captured initial and re-entry inputs.
+Use representative workload iterations and ``max_cached_io`` to increase
+calibration coverage. See ``QUANTIZATION.md`` for artifact naming, target
+compatibility, and validation guidance.
 
 ONNX backend parameters
 -----------------------

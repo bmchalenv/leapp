@@ -162,6 +162,14 @@ class LeappNode():
         self._create_backend(backend, backend_params)
 
     def _create_backend(self, backend, backend_params):
+        quantization = backend_params.get("quantization") if backend_params else None
+        if quantization is not None and backend not in {
+            "onnx", "onnx-dynamo", "onnx-torchscript"
+        }:
+            raise ValueError(
+                f"Node '{self.name}' requested quantization, but backend "
+                f"'{backend}' is not an ONNX export backend."
+            )
         available_backends = [
             "jit-script", "jit-trace", "onnx-dynamo", "onnx-torchscript",
             "exported-program",

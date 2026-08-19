@@ -252,6 +252,25 @@ class TestAnnotateMethod(LEAPPFunctionalTestBase):
             {"prescript": True, "report": True},
         )
 
+    def test_annotate_method_forwards_quantization(self):
+        """The public quantization argument reaches the ONNX export backend."""
+        @annotate.method(
+            export_with="onnx-torchscript",
+            quantization=["int8", "fp8", "nvfp4"],
+        )
+        def quantized_policy(obs: torch.Tensor):
+            return obs * 2.0
+
+        leapp.start(name=self.TEST_GRAPH_NAME)
+        quantized_policy(torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32))
+        leapp.stop()
+
+        node = annotate.nodes["quantized_policy"]
+        self.assertEqual(
+            node.export_backend.quantization_modes,
+            ("int8", "fp8", "nvfp4"),
+        )
+
 
 class TestAnnotateTensor(LEAPPFunctionalTestBase):
 

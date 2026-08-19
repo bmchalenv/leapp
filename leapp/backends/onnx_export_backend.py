@@ -13,11 +13,26 @@ from onnx import numpy_helper
 import tempfile
 
 from torch.onnx import _constants
+from leapp.backends.quantization import (
+    CapturedInputReader,
+    export_nvfp4_from_module,
+    get_modelopt_quantize,
+    normalize_quantization_modes,
+    variant_metadata,
+)
 
 class ONNXExportBackend(ExportBackend):
+    def __init__(self, node_context, backend_params=None):
+        super().__init__(node_context, backend_params)
+        self.quantization_modes = normalize_quantization_modes(
+            self.backend_params.get("quantization"))
+        self.quantization_variants = {}
+
     def get_backend_metadata(self):
         metadata = {}
         metadata['opset_version'] = getattr(self, 'opset_version', _constants.ONNX_DEFAULT_OPSET)
+        if self.quantization_variants:
+            metadata['quantization_variants'] = self.quantization_variants
         return metadata
 
     def get_backend_model_type(self):
@@ -158,6 +173,9 @@ class ONNXExportBackend(ExportBackend):
     def save(self, save_path: str) -> Tuple[str, str, str]:
         onnx_path = os.path.join(save_path, f"{self.node_context.name}.onnx")
 
+        if self.quantization_modes:
+            return self._save_quantized_variants(save_path, onnx_path)
+
         # Use ONNXProgram's save method
         self.compiled_model.save(
             onnx_path,
@@ -178,6 +196,79 @@ class ONNXExportBackend(ExportBackend):
         md5sum, sha256sum = self._verify_model_location_and_get_hash(onnx_path)
 
         return onnx_path, md5sum, sha256sum
+
+    def _validate_onnx_file(self, onnx_path: str) -> None:
+        if self.backend_params.get('skip_validation', False):
+            return
+        try:
+            onnx.checker.check_model(onnx_path)
+        except Exception as exc:
+            raise RuntimeError(
+                f"ONNX validation failed for quantized node "
+                f"'{self.node_context.name}' at {onnx_path}: {exc}"
+            ) from exc
+
+    def _save_quantized_variants(self, save_path: str, primary_path: str) -> Tuple[str, str, str]:
+        """Quantize one exported ONNX source into the requested deployment variants."""
+        quantize = get_modelopt_quantize()
+        reader = CapturedInputReader(self.node_context)
+
+        with tempfile.TemporaryDirectory(prefix=f"leapp-{self.node_context.name}-") as temp_dir:
+            source_path = os.path.join(temp_dir, f"{self.node_context.name}.onnx")
+            self.compiled_model.save(
+                source_path,
+                include_initializers=True,
+                keep_initializers_as_inputs=False,
+            )
+            source_uses_external_data = any(
+                entry.name != os.path.basename(source_path)
+                for entry in os.scandir(temp_dir)
+                if entry.is_file()
+            )
+
+            variants = {}
+            for mode in self.quantization_modes:
+                if mode == "int8":
+                    variant_path = primary_path
+                else:
+                    variant_path = os.path.join(
+                        save_path, f"{self.node_context.name}.{mode}.onnx")
+
+                try:
+                    if mode == "nvfp4":
+                        export_nvfp4_from_module(
+                            self.node_context, self.compiled_module, variant_path)
+                    else:
+                        reader.rewind()
+                        quantize(
+                            source_path,
+                            quantize_mode=mode,
+                            calibration_data_reader=reader,
+                            calibration_method="entropy",
+                            direct_io_types=False,
+                            output_path=variant_path,
+                            use_external_data_format=source_uses_external_data,
+                        )
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Failed to generate {mode} quantization variant for "
+                        f"node '{self.node_context.name}': {exc}"
+                    ) from exc
+
+                if not os.path.exists(variant_path):
+                    raise RuntimeError(
+                        f"ModelOpt did not produce the requested {mode} artifact "
+                        f"for node '{self.node_context.name}': {variant_path}"
+                    )
+                self._validate_onnx_file(variant_path)
+                md5sum, sha256sum = self._verify_model_location_and_get_hash(variant_path)
+                variants[mode] = variant_metadata(
+                    mode, variant_path, md5sum, sha256sum, reader.sample_count)
+
+        self.quantization_variants = variants
+        primary = variants["int8"]
+        self.compiled_model = SimplifiedONNXProgram(primary_path)
+        return primary_path, primary["md5sum"], primary["sha256sum"]
 
     def compile(self,  m: torch.nn.Module = None) -> SimplifiedONNXProgram:
         raise NotImplementedError(
